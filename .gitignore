@@ -1,6 +1,7 @@
 # Repo publik hanya memuat demo statis. Quantara/ dan arsip lokal tetap privat.
 /*
 !/.gitignore
+!/netlify.toml
 !/quantara-demo/
 /quantara-demo/*
 !/quantara-demo/index.html
