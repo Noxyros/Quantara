@@ -15,19 +15,6 @@ The repository contains a static export of the demo. The private application sou
 - Learn trading concepts through the in-app help and quiz content
 - Run entirely in the browser with no real-money trading
 
-## Demo
-
-Open `quantara-demo/index.html` in a browser or serve the repository with a static file server.
-
-For a local preview:
-
-```bash
-npx serve quantara-demo
-```
-
-Then open the URL printed by `serve`. If a port is shown as `3000`, for example, the demo is normally available at `http://localhost:3000`.
-
-
 ## Repository layout
 
 ```text
