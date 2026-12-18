@@ -1,0 +1,134 @@
+"""Synthetic-only bridge. No web server, provider, database or user-supplied code."""
+
+import json
+from dataclasses import dataclass
+
+from . import replay, strategy
+from .market import SYMBOLS, synthetic
+
+tape = synthetic()
+
+
+@dataclass(frozen=True)
+class Lab:
+    """Match strategy.run_lab's configuration protocol without importing FastAPI."""
+
+    session: str
+    method: str
+    symbol: str
+    start: int
+    end: int
+    capital: int
+    fee: int
+    slip: int
+
+    def model_dump(self):
+        return vars(self).copy()
+
+
+def new(profile):
+    s = replay.new_session(tape)
+    profile = dict(
+        pref=profile or dict(theme="dark", zone="America/New_York", favorites=[]),
+        archives=[],
+        experiments=[],
+    )
+    return s, profile
+
+
+def apply(data):
+    cmd = data.get("body") or {}
+    action = cmd.get("action", "state")
+    symbol = cmd.get("symbol", "NVDA")
+    if symbol not in SYMBOLS or cmd.get("mode", "synthetic") != "synthetic":
+        raise ValueError("Hanya simbol demo sintetis yang tersedia.")
+    if data["current"]:
+        s, meta = data["current"]
+        if s["hash"] != tape.digest or s["mode"] != "synthetic":
+            raise ValueError("Sesi tidak cocok dengan data demo.")
+    else:
+        s, meta = new(data.get("pref"))
+    lab = None
+    if data["path"] == "lab":
+        if cmd["session"] != s["id"] or cmd["method"] not in ["all", *strategy.METHODS]:
+            raise ValueError("Periksa strategi atau sesi.")
+        if any(type(cmd.get(k)) is not int for k in ("capital", "fee", "slip", "start", "end")) or not (
+            100 <= cmd["capital"] <= 10**10
+            and 0 <= cmd["fee"] <= 500
+            and 0 <= cmd["slip"] <= 500
+            and min(cmd["start"], cmd["end"]) >= 0
+        ):
+            raise ValueError("Periksa modal dan biaya.")
+        lab = strategy.run_lab(Lab(**cmd), tape.visible(s["index"])[symbol], "synthetic", tape.digest)
+        meta["experiments"].insert(0, lab["id"])
+    elif data["path"] == "command":
+        if cmd.get("session") != s["id"] or cmd.get("revision") != s["revision"]:
+            if (
+                action == "order"
+                and cmd.get("session") == s["id"]
+                and cmd["id"] in s["books"]["Kamu"]["orders"]
+            ):
+                action = "state"
+            else:
+                raise ValueError("Sesi berubah di tab lain. Muat ulang untuk melanjutkan.")
+        if action in ("new", "restore"):
+            prev = s
+            if action == "new":
+                s = replay.new_session(tape, min(cmd.get("target", 75), len(tape.times) - 1))
+            else:
+                s = data.get("restore")
+                if (
+                    not s
+                    or s["hash"] != tape.digest
+                    or s["id"] not in {a["id"] for a in meta["archives"]}
+                ):
+                    raise ValueError("Arsip tidak tersedia.")
+            meta["archives"] = [dict(id=prev["id"], time=prev["time"], mode="synthetic")] + [
+                a for a in meta["archives"] if a["id"] != s["id"]
+            ]
+        elif action == "advance":
+            replay.advance(s, tape, cmd["target"])
+        elif action == "order":
+            if not cmd.get("id"):
+                raise ValueError("ID diperlukan.")
+            replay.manual(s, tape, cmd["id"], symbol, cmd["side"], cmd["qty"])
+        elif action in ("start", "pause", "stop"):
+            if action == "start" and s["index"] == len(tape.times) - 1:
+                raise ValueError("Replay sudah selesai.")
+            replay.control(s, tape, cmd["profile"], symbol, action)
+        elif action == "preferences":
+            if (
+                cmd["theme"] not in ("dark", "light")
+                or cmd["zone"] not in ("America/New_York", "Asia/Pontianak")
+                or set(cmd["favorites"]) - set(SYMBOLS)
+            ):
+                raise ValueError("Preferensi tidak valid.")
+            meta["pref"] = {k: cmd[k] for k in ("zone", "theme", "favorites")}
+        elif action != "state":
+            raise ValueError("Perintah demo tidak dikenali.")
+        if action != "state":
+            s["revision"] += 1
+    if lab:
+        return dict(current=[s, meta], reply=lab)
+    snap = dict(
+        **replay.snapshot(s, tape),
+        **meta,
+        active=s["id"],
+        feed={},
+        last={},
+        modes=["synthetic"],
+        cloud=False,
+        user="Latihan terpisah" if data["practice"] else "Demo di browser",
+        practice=data["practice"],
+        browser=True,
+    )
+    return dict(current=[s, meta], reply=snap)
+
+
+def dispatch(message):
+    try:
+        return json.dumps(apply(json.loads(message)), allow_nan=False, separators=(",", ":"))
+    except (KeyError, IndexError, TypeError):
+        return json.dumps(dict(error="Periksa masukan demo."))
+    except ValueError as error:
+        return json.dumps(dict(error=str(error)))

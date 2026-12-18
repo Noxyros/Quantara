@@ -1,0 +1,64 @@
+import itertools
+from math import sqrt
+
+FEATURES = ["r1", "r5", "r15", "smaRatio", "rsi14", "volatility20", "volumeRatio"]
+CLASSES = ["down", "flat", "up"]
+
+
+def indicators(bars):
+    """Sequential Wilder smoothing. Restart the warm-up after a gap or overnight."""
+    segment = []
+    gain = loss = 0
+    for b in bars:
+        if not b["final"]:
+            raise ValueError("Fitur memerlukan bar final.")
+        if segment and b["time"] != segment[-1]["end"]:
+            segment = []
+            gain = loss = 0
+        segment.append(b)
+        n = len(segment) - 1
+        if n:
+            delta = b["c"] - segment[-2]["c"]
+            if n <= 14:
+                gain += max(delta, 0) / 14
+                loss += max(-delta, 0) / 14
+            else:
+                gain = (gain * 13 + max(delta, 0)) / 14
+                loss = (loss * 13 + max(-delta, 0)) / 14
+        if n < 19:
+            yield None
+            continue
+        prices = [v["c"] for v in segment[-21:]]
+        fast = sum(prices[-5:]) / 5
+        slow = sum(prices[-20:]) / 20
+        rsi = 100 * gain / (gain + loss) if gain + loss else 50
+        returns = [y / x - 1 for x, y in itertools.pairwise(prices)]
+        mean = sum(returns) / len(returns)
+        vol = sqrt(sum((r - mean) ** 2 for r in returns) / len(returns))
+        yield dict(
+            r1=prices[-1] / prices[-2] - 1,
+            r5=prices[-1] / prices[-6] - 1,
+            r15=prices[-1] / prices[-16] - 1,
+            smaRatio=fast / slow,
+            rsi14=rsi,
+            volatility20=vol,
+            volumeRatio=b["v"] * 20 / sum(v["v"] for v in segment[-20:]),
+            sma5=fast / 100,
+            sma20=slow / 100,
+            ready=n >= 20,
+        )
+
+
+def vector(row):
+    return [row[f] for f in FEATURES]
+
+
+def samples(bars):
+    rows = list(indicators(bars))
+    for i, row in enumerate(rows[:-15]):
+        if not row or not row["ready"] or bars[i + 15]["time"] != bars[i]["time"] + 900:
+            continue
+        price = bars[i]["c"]
+        delta = 1000 * (bars[i + 15]["c"] - price)
+        label = "up" if delta > 2 * price else "down" if delta < -2 * price else "flat"
+        yield vector(row), label

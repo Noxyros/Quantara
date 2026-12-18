@@ -1,0 +1,36 @@
+# Repo publik hanya memuat demo statis. Quantara/ dan arsip lokal tetap privat.
+/*
+!/.gitignore
+!/quantara-demo/
+/quantara-demo/*
+!/quantara-demo/index.html
+!/quantara-demo/icon.svg
+!/quantara-demo/_next/
+!/quantara-demo/sim/
+
+# Batasi aset ke format yang dipakai paket demo.
+/quantara-demo/_next/**
+!/quantara-demo/_next/**/
+!/quantara-demo/_next/static/**/*.js
+!/quantara-demo/_next/static/**/*.css
+!/quantara-demo/_next/static/**/*.woff2
+/quantara-demo/sim/*
+!/quantara-demo/sim/[0-9].bin
+!/quantara-demo/sim/[0-9][0-9].bin
+!/quantara-demo/sim/files.json
+!/quantara-demo/sim/NOTICE.txt
+!/quantara-demo/sim/pyodide-lock.json
+!/quantara-demo/sim/pyodide.mjs
+!/quantara-demo/sim/pyodide.asm.mjs
+!/quantara-demo/sim/pyodide.asm.wasm
+!/quantara-demo/sim/python_stdlib.zip
+!/quantara-demo/sim/worker.mjs
+
+.env
+.env.*
+.vercel/
+.DS_Store
+*.pem
+*.key
+*.sqlite*
+*.db

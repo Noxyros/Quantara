@@ -1,0 +1,136 @@
+from uuid import uuid4
+
+from . import forest
+from .features import indicators
+from .ledger import book, expire, mark, metrics, settle, submit
+from .market import SYMBOLS
+from .strategy import MAX_TRADES, METHODS, PROFILES, RF, decide
+
+
+def models(tape):
+    return {
+        k: (m["version"] if (m := forest.available(k, tape.source, tape.times[0])) else "Belum tersedia")
+        for k in SYMBOLS
+    }
+
+
+def control(session, tape, profile, symbol, action):
+    if profile not in PROFILES:
+        raise ValueError("Profil tidak dikenali.")
+    bots = session["bots"]
+    state = bots.get(profile, {}).get("state", "stopped")
+    if action == "start":
+        if state == "running" or not forest.available(symbol, tape.source, tape.times[0]):
+            raise ValueError("Bot aktif atau model belum tersedia.")
+        account = session["books"].setdefault(profile, book())
+        if (account["positions"] or state == "paused") and bots[profile]["symbol"] != symbol:
+            raise ValueError("Lanjutkan simbol bot sebelumnya.")
+        if not account["curve"]:
+            account["curve"] = [
+                dict(time=p["time"], equity=1000000, cash=1000000)
+                for p in session["books"]["Kamu"]["curve"]
+            ]
+        bots[profile] = dict(symbol=symbol, state="running", maxTrades=MAX_TRADES)
+        bars = tape.visible(session["index"])[symbol]
+        if bars and session["index"] < len(tape.times) - 1:
+            decide(
+                account,
+                RF,
+                symbol,
+                bars,
+                session["prices"],
+                tape.source,
+                profile=profile,
+                limit_pct=PROFILES[profile][1],
+            )
+    elif state == "stopped":
+        raise ValueError("Bot tidak aktif.")
+    else:
+        bots[profile]["state"] = "paused" if action == "pause" else "stopped"
+        if action == "stop":
+            expire(session["books"][profile], "CANCELLED")
+
+
+def decide_frame(session, tape, i, frame, cache):
+    if i < 20 or i == len(tape.times) - 1:
+        return
+    for symbol in frame:
+        bars = [b for b in tape.series[symbol] if b["time"] <= tape.times[i]]
+        if symbol not in cache:
+            cache[symbol] = (indicators(tape.series[symbol]), [])
+        stream, features = cache[symbol]
+        while len(features) < len(bars):
+            features.append(next(stream))
+        for name, account in session["books"].items():
+            bot = session["bots"].get(name)
+            if name in METHODS or (bot and bot["state"] == "running" and bot["symbol"] == symbol):
+                decide(
+                    account,
+                    RF if bot else name,
+                    symbol,
+                    bars,
+                    session["prices"],
+                    tape.source,
+                    features=features,
+                    profile=name if bot else None,
+                    limit_pct=PROFILES[name][1] if bot else 20,
+                )
+
+
+def new_session(tape, index=None):
+    session = dict(
+        id=uuid4().hex,
+        mode=tape.source,
+        hash=tape.digest,
+        index=-1,
+        books={"Kamu": book()},
+        prices={},
+        seed=42,
+        bots={},
+        revision=0,
+    )
+    for method in METHODS:
+        if method != RF or any(v != "Belum tersedia" for v in models(tape).values()):
+            session["books"][method] = book()
+    advance(session, tape, min(75, len(tape.times) - 1) if index is None else index)
+    return session
+
+
+def advance(session, tape, target):
+    if not session["index"] <= target < len(tape.times):
+        raise ValueError("Waktu di luar sesi.")
+    cache = {}
+    for i in range(session["index"] + 1, target + 1):
+        t = tape.times[i]
+        frame = tape.frames[t]
+        for symbol, b in frame.items():
+            for account in session["books"].values():
+                settle(account, symbol, b["o"], t)
+            session["prices"][symbol] = b["c"]
+        session.update(index=i, time=t + 60)
+        for account in session["books"].values():
+            mark(account, session["prices"], t + 60)
+            if i == len(tape.times) - 1:
+                expire(account)
+        decide_frame(session, tape, i, frame, cache)
+
+
+def manual(session, tape, key, symbol, side, qty):
+    if symbol not in SYMBOLS or symbol not in session["prices"]:
+        raise ValueError("Harga belum ada.")
+    if session["index"] == len(tape.times) - 1:
+        raise ValueError("Sesi selesai. Mulai sesi baru.")
+    return submit(
+        session["books"]["Kamu"], key, symbol, side, qty, session["time"], session["prices"][symbol]
+    )
+
+
+def snapshot(session, tape):
+    return {
+        **session,
+        "model": models(tape),
+        "profiles": PROFILES,
+        "bars": tape.visible(session["index"]),
+        "length": len(tape.times),
+        "stats": {name: metrics(account) for name, account in session["books"].items()},
+    }

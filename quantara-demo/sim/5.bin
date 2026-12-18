@@ -1,0 +1,156 @@
+"""One execution engine. All money on the wire and in the journal is in USD cents."""
+
+from decimal import ROUND_HALF_UP, Decimal
+
+
+def rounded(value):
+    return int(Decimal(value).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def quote(price, side, qty, fee=5, slip=5):
+    direction = 1 if side == "BUY" else -1
+    execution = rounded(Decimal(price) * (10000 + direction * slip) / 10000)
+    gross = execution * qty
+    commission = rounded(Decimal(gross) * fee / 10000)
+    return execution, commission, -direction * gross - commission
+
+
+def book(capital=1_000_000, fee=5, slip=5):
+    return dict(
+        initial=capital,
+        cash=capital,
+        fee=fee,
+        slip=slip,
+        positions={},
+        realized=0,
+        orders={},
+        journal=[],
+        curve=[],
+        decisions=[],
+        costs=0,
+    )
+
+
+def position(account, symbol):
+    return account["positions"].get(symbol, dict(qty=0, basis=0))
+
+
+def value(account, prices):
+    return account["cash"] + sum(p["qty"] * prices[s] for s, p in account["positions"].items())
+
+
+def mark(account, prices, time):
+    equity = value(account, prices)
+    item = dict(time=time, equity=equity, cash=account["cash"])
+    curve = account["curve"]
+    if curve and curve[-1]["time"] == time:
+        curve[-1] = item
+    else:
+        curve.append(item)
+
+
+def validate(account, order, price):
+    side, qty = order["side"], order["qty"]
+    if type(qty) is not int or qty <= 0 or qty > 1_000_000_000:
+        return "INVALID_QTY"
+    if side == "SELL" and qty > position(account, order["symbol"])["qty"]:
+        return "INSUFFICIENT_SHARES"
+    change = quote(price, side, qty, account["fee"], account["slip"])[2]
+    if account["cash"] + change < 0:
+        return "INSUFFICIENT_CASH"
+    if order["limit"] is not None and -change > order["limit"]:
+        return "LIMIT"
+    return "PENDING"
+
+
+def submit(account, key, symbol, side, qty, time, price, limit=None):
+    if side not in ("BUY", "SELL"):
+        raise ValueError("Sisi order tidak valid.")
+    if key in account["orders"]:
+        return "DUPLICATE"
+    order = dict(id=key, symbol=symbol, side=side, qty=qty, time=time, limit=limit, reference=price)
+    order["status"] = validate(account, order, price)
+    account["orders"][key] = order
+    return order["status"]
+
+
+def settle(account, symbol, price, time, *, live=False):
+    # A replay open shares the timestamp of the preceding close, but is a later event.
+    for order in account["orders"].values():
+        if order["symbol"] != symbol or order["status"] != "PENDING":
+            continue
+        if time < order["time"] or (live and time <= order["time"]):
+            continue
+        order["status"] = validate(account, order, price)
+        if order["status"] != "PENDING":
+            continue
+        qty, side = order["qty"], order["side"]
+        fill, fee, change = quote(price, side, qty, account["fee"], account["slip"])
+        p = position(account, symbol)
+        pnl = None
+        if side == "BUY":
+            p["basis"] -= change
+            p["qty"] += qty
+        else:
+            released = rounded(Decimal(p["basis"]) * qty / p["qty"])
+            pnl = change - released
+            account["realized"] += pnl
+            p["basis"] -= released
+            p["qty"] -= qty
+        if p["qty"]:
+            account["positions"][symbol] = p
+        else:
+            del account["positions"][symbol]
+        account["cash"] += change
+        account["costs"] += fee + abs(fill - price) * qty
+        order.update(
+            status="FILLED",
+            filled=time,
+            price=fill,
+            market=price,
+            commission=fee,
+            delta=change,
+            cash=account["cash"],
+            pnl=pnl,
+        )
+        account["journal"].append(
+            dict(
+                id=order["id"],
+                time=time,
+                delta=change,
+                cash=account["cash"],
+                symbol=symbol,
+                qty=p["qty"],
+                basis=p["basis"],
+            )
+        )
+
+
+def expire(account, status="EXPIRED"):
+    for order in account["orders"].values():
+        if order["status"] == "PENDING":
+            order["status"] = status
+
+
+def metrics(account):
+    curve = account["curve"]
+    peak = account["initial"]
+    drawdown = 0
+    for point in curve:
+        peak = max(peak, point["equity"])
+        drawdown = max(drawdown, 1 - point["equity"] / peak)
+    closed = [o["pnl"] for o in account["orders"].values() if o.get("pnl") is not None]
+    equity = curve[-1]["equity"] if curve else peak
+    return dict(
+        equity=equity,
+        cash=account["cash"],
+        market=equity - account["cash"],
+        realized=account["realized"],
+        unrealized=equity - account["initial"] - account["realized"],
+        net=(equity / account["initial"] - 1) * 100,
+        drawdown=drawdown * 100,
+        closed=len(closed),
+        winRate=100 * sum(p > 0 for p in closed) / len(closed) if closed else None,
+        costs=account["costs"],
+        fills=len(account["journal"]),
+    )

@@ -1,0 +1,100 @@
+"""Read data-only trees, never executable model pickles."""
+
+import gzip
+import json
+import math
+import struct
+import zlib
+from functools import lru_cache
+from hashlib import sha256
+
+from .features import CLASSES, FEATURES, vector
+from .market import ROOT
+
+ARTIFACTS = ROOT / "models/artifacts"
+
+
+def save(model, symbol, source, cutoff, data_hash):
+    trees = []
+    for est in model.estimators_:
+        tree = est.tree_
+        trees.append(
+            [
+                [int(f), float(t), int(left), int(r)]
+                if left != -1
+                else [float(v) / sum(values[0]) for v in values[0]]
+                for f, t, left, r, values in zip(
+                    tree.feature,
+                    tree.threshold,
+                    tree.children_left,
+                    tree.children_right,
+                    tree.value,
+                    strict=False,
+                )
+            ]
+        )
+    meta = dict(
+        symbol=symbol,
+        source=source,
+        cutoff=cutoff,
+        features=FEATURES,
+        classes=list(model.classes_),
+        parameters=model.get_params(),
+        dataHash=data_hash,
+        trees=trees,
+    )
+    raw = json.dumps(meta, separators=(",", ":"), allow_nan=False).encode()
+    version = sha256(raw).hexdigest()
+    ARTIFACTS.mkdir(parents=True, exist_ok=True)
+    path = ARTIFACTS / f"{source}-{symbol}.json.gz"
+    path.write_bytes(gzip.compress(raw, compresslevel=3, mtime=0))
+    path.with_suffix(".sha256").write_text(version)
+    load.cache_clear()
+    return version[:10]
+
+
+@lru_cache(maxsize=12)
+def load(symbol, source):
+    path = ARTIFACTS / f"{source}-{symbol}.json.gz"
+    try:
+        raw = gzip.decompress(path.read_bytes())
+        checksum = sha256(raw).hexdigest()
+        model = json.loads(raw)
+        if (
+            checksum != path.with_suffix(".sha256").read_text()
+            or model["features"] != FEATURES
+            or model["symbol"] != symbol
+            or model["source"] != source
+            or sorted(model["classes"]) != CLASSES
+            or len(model["trees"]) != 200
+        ):
+            return None
+        model["version"] = ("RF simulasi " if source == "synthetic" else "RF IEX ") + checksum[:10]
+        return model
+    except (ValueError, KeyError, OSError, EOFError, TypeError, zlib.error):
+        return None
+
+
+def available(symbol, source, time):
+    model = load(symbol, "synthetic" if source == "synthetic" else "iex")
+    return model if model and model["cutoff"] <= time else None
+
+
+def predict(model, row):
+    # sklearn casts input to float32 before following thresholds.
+    x = struct.unpack("7f", struct.pack("7f", *vector(row)))
+    totals = [0.0, 0.0, 0.0]
+    for tree in model["trees"]:
+        node = tree[0]
+        while len(node) == 4:
+            f, t, left, r = node
+            node = tree[left if x[f] <= t else r]
+        for i, v in enumerate(node):
+            totals[i] += v
+    scores = {
+        k: round(100 * v / len(model["trees"]), 4)
+        for k, v in zip(model["classes"], totals, strict=False)
+    }
+    if not math.isclose(sum(scores.values()), 100, abs_tol=0.001):
+        raise ValueError("Skor tidak valid.")
+    return scores

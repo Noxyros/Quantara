@@ -1,0 +1,103 @@
+import csv
+import hashlib
+import json
+import math
+from datetime import UTC, datetime
+from decimal import Decimal
+from pathlib import Path
+
+from .ledger import rounded
+
+ROOT = Path(__file__).resolve().parents[3]
+NAMES = {
+    "NVDA": "NVIDIA Corp.",
+    "AAPL": "Apple Inc.",
+    "MSFT": "Microsoft Corp.",
+    "TSLA": "Tesla Inc.",
+    "AMZN": "Amazon.com Inc.",
+}
+SYMBOLS = list(NAMES)
+
+
+def timestamp(value):
+    instant = datetime.fromisoformat(value)
+    if not instant.tzinfo:
+        raise ValueError("Waktu wajib memiliki zona.")
+    return instant.timestamp()
+
+
+def iso(time):
+    return datetime.fromtimestamp(time, UTC).isoformat()
+
+
+def cents(value):
+    price = rounded(Decimal(str(value)) * 100)
+    if price <= 0:
+        raise ValueError("Harga tidak valid.")
+    return price
+
+
+def bar(symbol, start, ohlcv, source, received):
+    o, h, low, c, v = ohlcv
+    o, h, low, c = map(cents, [o, h, low, c])
+    if (
+        symbol not in SYMBOLS
+        or start % 60
+        or h < max(o, c)
+        or low > min(o, c)
+        or not math.isfinite(float(v))
+        or int(v) <= 0
+        or received < start + 60
+    ):
+        raise ValueError("Bar tidak valid atau belum selesai.")
+    return dict(
+        symbol=symbol,
+        time=int(start),
+        end=int(start) + 60,
+        interval=60,
+        o=o,
+        h=h,
+        l=low,
+        c=c,
+        v=int(v),
+        source=source,
+        received=received,
+        final=True,
+    )
+
+
+class Tape:
+    def __init__(self, bars, source="synthetic"):
+        self.source = source
+        self.frames = {}
+        for b in bars:
+            if b["source"] != source or not b["final"]:
+                raise ValueError("Sumber atau status bar tidak cocok.")
+            self.frames.setdefault(b["time"], {})[b["symbol"]] = b
+        self.times = sorted(self.frames)
+        self.series = {s: [] for s in SYMBOLS}
+        for t in self.times:
+            for s, b in self.frames[t].items():
+                self.series[s].append(b)
+        self.digest = hashlib.sha256(json.dumps(self.series, sort_keys=True).encode()).hexdigest()
+
+    def visible(self, index):
+        t = self.times[index]
+        return {s: [b for b in bars if b["time"] <= t] for s, bars in self.series.items()}
+
+
+def synthetic():
+    path = ROOT / "fixtures/demo-1m.csv"
+    with path.open() as f:
+        return Tape(
+            [
+                bar(
+                    r["symbol"],
+                    t := (timestamp(r["start_utc"])),
+                    [r[k] for k in ("open", "high", "low", "close", "volume")],
+                    r["source"],
+                    t + 60,
+                )
+                for r in csv.DictReader(f)
+            ]
+        )

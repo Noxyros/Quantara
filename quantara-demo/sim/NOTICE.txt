@@ -1,0 +1,1 @@
+Quantara browser simulator. Pyodide 314.0.8, MPL-2.0, source https://github.com/pyodide/pyodide/tree/314.0.8 and https://www.mozilla.org/MPL/2.0/. Python standard library https://docs.python.org/3/license.html. Synthetic data only.

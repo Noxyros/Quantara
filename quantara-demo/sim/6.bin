@@ -1,0 +1,180 @@
+from uuid import uuid4
+
+from . import forest
+from .features import indicators
+from .ledger import book, expire, mark, metrics, position, quote, settle, submit, value
+
+PROFILES = {"Conservative": [85, 10, 2, 4], "Balanced": [75, 20, 3, 6], "Aggressive": [65, 30, 5, 10]}
+HOLD = "Buy & Hold"
+SMA = "SMA + RSI"
+RF = "Random Forest"
+METHODS = [HOLD, SMA, RF]
+MAX_TRADES = 10
+
+
+def signal(method, now, prev, held, scores, threshold):
+    if method == HOLD:
+        return "BUY", "Pembelian tunggal pada awal periode."
+    if method == SMA:
+        if now and prev and now["ready"]:
+            if prev["sma5"] <= prev["sma20"] and now["sma5"] > now["sma20"] and now["rsi14"] < 70:
+                return "BUY", "SMA 5 melintasi SMA 20 ke atas. RSI di bawah 70."
+            if (
+                held
+                and prev["sma5"] >= prev["sma20"]
+                and now["sma5"] < now["sma20"]
+                and now["rsi14"] > 30
+            ):
+                return "SELL", "SMA 5 melintasi SMA 20 ke bawah. RSI di atas 30."
+            return "HOLD", "Syarat persilangan SMA dan RSI belum terpenuhi."
+        return "HOLD", "Pemanasan indikator belum lengkap."
+    if not scores:
+        return "HOLD", "Model atau 21 bar berurutan belum tersedia."
+    label = "down" if held else "up"
+    score = scores[label]
+    action = ("SELL" if held else "BUY") if score >= threshold else "HOLD"
+    return (
+        action,
+        f"Skor {'turun' if held else 'naik'} {score:.1f}% {'mencapai' if score >= threshold else 'di bawah'} ambang {threshold}%.",
+    )
+
+
+def decide(
+    account,
+    method,
+    symbol,
+    bars,
+    prices,
+    source,
+    *,
+    at=None,
+    features=None,
+    limit_pct=20,
+    profile=None,
+    forecast=None,
+):
+    latest = bars[-1]
+    time = at if at is not None else latest["end"]
+    key = f"{symbol}-{latest['end']}"
+    if account.get("processed", {}).get(symbol, 0) >= latest["end"]:
+        return
+    account.setdefault("processed", {})[symbol] = latest["end"]
+    if method == HOLD and any(o["symbol"] == symbol for o in account["orders"].values()):
+        return
+    rows = features if features is not None else list(indicators(bars))
+    now = rows[-1]
+    prev = rows[-2] if len(rows) > 1 else None
+    p = position(account, symbol)
+    held = p["qty"]
+    limit = value(account, prices) * limit_pct // 100
+    threshold, _, stop, target = PROFILES[profile or "Balanced"]
+    scores = None
+    version = method
+    if method == RF:
+        model = forest.available(symbol, source, bars[0]["time"])
+        version = model["version"] if model else "RF belum tersedia"
+        if now and now["ready"] and model:
+            scores = forest.predict(model, now)
+        if forecast is not None:
+            scores, version = forecast, "Stub uji"
+    action, reason = signal(method, now, prev, held, scores, threshold)
+    risk = "Tidak ada order."
+    price = latest["c"]
+    pending = any(o["status"] == "PENDING" and o["symbol"] == symbol for o in account["orders"].values())
+    if profile and held:
+        ret = 100 * (held * price / p["basis"] - 1)
+        if ret <= -stop or ret >= target:
+            action = "SELL"
+            risk = (
+                f"{'Stop loss' if ret <= -stop else 'Take profit'} pada {ret:+.2f}%. Exit didahulukan."
+            )
+    qty = held
+    if pending:
+        action, risk = "HOLD", "Masih ada order menunggu."
+    elif action == "BUY":
+        unit = quote(price, "BUY", 1, account["fee"], account["slip"])[0]
+        qty = min(limit, account["cash"]) // unit
+        while qty and -quote(price, "BUY", qty, account["fee"], account["slip"])[2] > min(
+            limit, account["cash"]
+        ):
+            qty -= 1
+        if held:
+            action, risk = "HOLD", "Sudah ada posisi pada simbol ini."
+        elif profile and len(account["journal"]) >= MAX_TRADES - 1:
+            action, risk = "REJECT", "Batas transaksi tercapai. Satu slot dicadangkan untuk keluar."
+        elif not qty:
+            action, risk = "REJECT", "Batas modal tidak cukup untuk satu lembar."
+        else:
+            risk = f"Lolos batas {limit_pct}% ekuitas."
+    elif action == "SELL" and risk == "Tidak ada order.":
+        risk = "Tutup seluruh posisi."
+    order = None
+    if action in ("BUY", "SELL"):
+        order = key
+        result = submit(
+            account, key, symbol, action, qty, time, price, limit if action == "BUY" else None
+        )
+        if result != "PENDING":
+            action = "REJECT"
+    account["decisions"].append(
+        dict(
+            time=time,
+            barEnd=latest["end"],
+            symbol=symbol,
+            version=version,
+            action=action,
+            reason=reason,
+            risk=risk,
+            threshold=threshold if method == RF else 0,
+            scores=scores,
+            order=order,
+            facts=now or {},
+            limit=limit,
+        )
+    )
+
+
+def backtest(bars, method, capital, fee, slip, start, end, source):
+    if start < 0 or start >= end or end >= len(bars):
+        return dict(message="Sampel tidak cukup. Pilih sedikitnya dua bar yang tersedia.")
+    symbol = bars[0]["symbol"]
+    if method == RF and not forest.available(symbol, source, bars[0]["time"]):
+        return dict(message="Random Forest belum siap untuk simbol dan periode ini.")
+    rows = list(indicators(bars[: end + 1]))
+    if method != HOLD and not any(row and row["ready"] for row in rows[start:end]):
+        return dict(message="Sampel tidak cukup. Perlu 21 menit berurutan dan satu bar eksekusi.")
+    account = book(capital, fee, slip)
+    for i in range(start, end + 1):
+        b = bars[i]
+        settle(account, symbol, b["o"], b["time"])
+        prices = {symbol: b["c"]}
+        mark(account, prices, b["end"])
+        if i < end:
+            decide(account, method, symbol, bars[: i + 1], prices, source, features=rows[: i + 1])
+    expire(account)
+    return dict(
+        book=account,
+        stats=metrics(account),
+        message="" if account["journal"] else "Tidak ada transaksi pada periode ini.",
+    )
+
+
+def run_lab(cfg, bars, source, digest):
+    methods = METHODS if cfg.method == "all" else [cfg.method]
+    config = dict(
+        **cfg.model_dump(),
+        feed=source,
+        hash=digest,
+        exposure=20,
+        seed=42,
+        startUTC=bars[cfg.start]["time"] if cfg.start < len(bars) else None,
+        endUTC=bars[cfg.end]["end"] if cfg.end < len(bars) else None,
+    )
+    return dict(
+        id=uuid4().hex,
+        config=config,
+        results={
+            m: backtest(bars, m, cfg.capital, cfg.fee, cfg.slip, cfg.start, cfg.end, source)
+            for m in methods
+        },
+    )
