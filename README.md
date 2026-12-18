@@ -27,15 +27,6 @@ npx serve quantara-demo
 
 Then open the URL printed by `serve`. If a port is shown as `3000`, for example, the demo is normally available at `http://localhost:3000`.
 
-## Deploy
-
-The included `netlify.toml` publishes `quantara-demo` as the Netlify build directory.
-
-1. Import this repository into Netlify.
-2. Keep the published directory set to `quantara-demo`.
-3. Deploy the site.
-
-No build command is required because `quantara-demo` is already a static export.
 
 ## Repository layout
 
